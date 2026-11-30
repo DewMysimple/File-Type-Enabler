@@ -20,6 +20,11 @@ export function getFormat(extension: string): FormatId | undefined {
   return formatByExtension.get(extension.toLowerCase());
 }
 
+export function getPathFormat(path: string): FormatId | undefined {
+  const dot = path.lastIndexOf(".");
+  return dot < 0 ? undefined : getFormat(path.slice(dot + 1));
+}
+
 export function readSettings(data: unknown): FileTypeSettings {
   const settings = { ...DEFAULT_SETTINGS };
   if (!data || typeof data !== "object") return settings;

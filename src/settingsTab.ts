@@ -24,6 +24,6 @@ export class FileTypeEnablerSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("关于").setHeading();
     new Setting(containerEl)
       .setName(this.plugin.manifest.name)
-      .setDesc("版本 " + this.plugin.manifest.version + " · 管理左侧文件浏览器中的额外文件格式。");
+      .setDesc("版本 " + this.plugin.manifest.version + " · 格式开关同时控制文件浏览器和关系图谱中的显示。");
   }
 }

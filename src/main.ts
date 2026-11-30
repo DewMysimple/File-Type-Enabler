@@ -1,14 +1,21 @@
-import { Notice, Plugin, type View } from "obsidian";
-import { attachExplorerFilter, EXPLORER_VIEW_TYPE, type ExplorerFilter } from "./fileExplorer";
-import { readSettings, type FormatId } from "./settings";
+import { debounce, Notice, Plugin, TFolder, type TAbstractFile, type View } from "obsidian";
+import { attachExplorerFilter, EXPLORER_VIEW_TYPE } from "./fileExplorer";
+import { attachGraphFilter, GRAPH_VIEW_TYPES } from "./graph";
+import { getPathFormat, readSettings, type FormatId } from "./settings";
 import { FileTypeEnablerSettingTab } from "./settingsTab";
+import type { ViewFilter } from "./viewFilter";
 
 export default class FileTypeEnablerPlugin extends Plugin {
   private settings = readSettings(null);
   private saveQueue = Promise.resolve();
-  private readonly explorers = new Map<View, ExplorerFilter>();
+  private readonly filters = new Map<View, ViewFilter>();
   private stopped = false;
-  private reportedCompatibilityIssue = false;
+  private readonly reportedIssues = new Set<string>();
+  private readonly refreshGraphs = debounce(() => {
+    for (const [view, filter] of this.filters) {
+      if (view.getViewType() !== EXPLORER_VIEW_TYPE) this.refreshView(view, filter);
+    }
+  }, 50);
 
   async onload(): Promise<void> {
     try {
@@ -20,15 +27,28 @@ export default class FileTypeEnablerPlugin extends Plugin {
     if (this.stopped) return;
 
     this.addSettingTab(new FileTypeEnablerSettingTab(this.app, this));
-    const { workspace } = this.app;
-    this.registerEvent(workspace.on("layout-change", () => this.syncExplorers()));
-    workspace.onLayoutReady(() => this.syncExplorers());
+    const { workspace, vault } = this.app;
+    this.registerEvent(workspace.on("layout-change", () => this.syncViews()));
+    workspace.onLayoutReady(() => {
+      if (this.stopped) return;
+      this.syncViews();
+      // An unlinked attachment can change without triggering link resolution.
+      const onFileChange = (file: TAbstractFile, oldPath?: string) => {
+        if (file instanceof TFolder || getPathFormat(file.path) || (oldPath && getPathFormat(oldPath))) {
+          this.refreshGraphs();
+        }
+      };
+      this.registerEvent(vault.on("create", onFileChange));
+      this.registerEvent(vault.on("delete", onFileChange));
+      this.registerEvent(vault.on("rename", onFileChange));
+    });
   }
 
   onunload(): void {
     this.stopped = true;
-    for (const explorer of this.explorers.values()) this.disposeExplorer(explorer);
-    this.explorers.clear();
+    this.refreshGraphs.cancel();
+    for (const [view, filter] of this.filters) this.disposeView(view, filter, true);
+    this.filters.clear();
   }
 
   isEnabled(format: FormatId): boolean {
@@ -40,8 +60,8 @@ export default class FileTypeEnablerPlugin extends Plugin {
 
     const settings = { ...this.settings, [format]: enabled };
     this.settings = settings;
-    this.syncExplorers();
-    for (const explorer of this.explorers.values()) this.refreshExplorer(explorer);
+    this.syncViews();
+    for (const [view, filter] of this.filters) this.refreshView(view, filter);
 
     this.saveQueue = this.saveQueue.then(async () => {
       try {
@@ -55,59 +75,60 @@ export default class FileTypeEnablerPlugin extends Plugin {
     });
   }
 
-  private syncExplorers(): void {
+  private syncViews(): void {
     if (this.stopped) return;
-    const views = new Set(this.app.workspace.getLeavesOfType(EXPLORER_VIEW_TYPE)
-      .filter((leaf) => !leaf.isDeferred)
-      .map((leaf) => leaf.view));
+    const views = new Set<View>();
+    for (const type of [EXPLORER_VIEW_TYPE, ...GRAPH_VIEW_TYPES]) {
+      for (const leaf of this.app.workspace.getLeavesOfType(type)) {
+        if (!leaf.isDeferred) views.add(leaf.view);
+      }
+    }
 
-    for (const [view, explorer] of this.explorers) {
+    for (const [view, filter] of this.filters) {
       if (views.has(view)) continue;
-      this.disposeExplorer(explorer);
-      this.explorers.delete(view);
+      this.disposeView(view, filter, false);
+      this.filters.delete(view);
     }
 
     for (const view of views) {
-      if (this.explorers.has(view)) continue;
-
+      if (this.filters.has(view)) continue;
+      const attach = view.getViewType() === EXPLORER_VIEW_TYPE ? attachExplorerFilter : attachGraphFilter;
       try {
-        const explorer = attachExplorerFilter(
-          view,
-          (format) => this.isEnabled(format),
-          (error) => this.reportCompatibilityIssue(error),
-        );
-        if (explorer) {
-          this.explorers.set(view, explorer);
-          this.refreshExplorer(explorer);
+        const filter = attach(view, (format) => this.isEnabled(format), (error) => this.reportIssue(view, error));
+        if (filter) {
+          this.filters.set(view, filter);
+          this.refreshView(view, filter);
         } else {
-          this.reportCompatibilityIssue(new Error("File explorer view API unavailable"));
+          this.reportIssue(view, new Error("View filter API unavailable"));
         }
       } catch (error) {
-        this.reportCompatibilityIssue(error);
+        this.reportIssue(view, error);
       }
     }
   }
 
-  private refreshExplorer(explorer: ExplorerFilter): void {
+  private refreshView(view: View, filter: ViewFilter): void {
     try {
-      explorer.refresh();
+      filter.refresh();
     } catch (error) {
-      this.reportCompatibilityIssue(error);
+      this.reportIssue(view, error);
     }
   }
 
-  private disposeExplorer(explorer: ExplorerFilter): void {
+  private disposeView(view: View, filter: ViewFilter, redraw: boolean): void {
     try {
-      explorer.dispose();
+      filter.dispose(redraw);
     } catch (error) {
-      console.warn("[File Type Enabler] Could not restore file explorer", error);
+      console.warn("[File Type Enabler] Could not restore " + view.getViewType(), error);
     }
   }
 
-  private reportCompatibilityIssue(error: unknown): void {
-    if (this.reportedCompatibilityIssue || this.stopped) return;
-    this.reportedCompatibilityIssue = true;
-    console.warn("[File Type Enabler] File explorer compatibility issue", error);
-    new Notice("File Type Enabler 无法为当前文件浏览器应用部分格式设置。");
+  private reportIssue(view: View, error: unknown): void {
+    const type = view.getViewType();
+    if (this.reportedIssues.has(type) || this.stopped) return;
+    this.reportedIssues.add(type);
+    console.warn("[File Type Enabler] Compatibility issue in " + type, error);
+    const name = type === EXPLORER_VIEW_TYPE ? "文件浏览器" : "关系图谱";
+    new Notice("File Type Enabler 无法为当前" + name + "应用部分格式设置。");
   }
 }

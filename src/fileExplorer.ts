@@ -1,5 +1,6 @@
 import { TFile, type TAbstractFile, type TFolder, type View } from "obsidian";
 import { getFormat, type FormatId } from "./settings";
+import { replaceMethod, type ViewFilter } from "./viewFilter";
 
 export const EXPLORER_VIEW_TYPE = "file-explorer";
 
@@ -25,30 +26,11 @@ interface ExplorerView extends View {
   revealInFolder?(file: TAbstractFile): void;
 }
 
-export interface ExplorerFilter {
-  refresh(): void;
-  dispose(): void;
-}
-
 function isExplorerView(view: View): view is ExplorerView {
   const candidate = view as Partial<ExplorerView>;
   return !!candidate.fileItems && typeof candidate.fileItems === "object"
     && typeof candidate.getSortedFolderItems === "function"
     && typeof candidate.requestSort === "function";
-}
-
-function replaceMethod<T extends object, K extends keyof T>(
-  target: T, key: K, replacement: T[K],
-): () => void {
-  const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  target[key] = replacement;
-
-  return () => {
-    // A plugin that wrapped our method later can keep its wrapper intact.
-    if (target[key] !== replacement) return;
-    if (descriptor) Object.defineProperty(target, key, descriptor);
-    else Reflect.deleteProperty(target, key);
-  };
 }
 
 function deselectHiddenItem(tree: ExplorerTree | undefined, item: ExplorerItem): void {
@@ -68,7 +50,7 @@ export function attachExplorerFilter(
   view: View,
   isEnabled: (format: FormatId) => boolean,
   reportError: (error: unknown) => void,
-): ExplorerFilter | null {
+): ViewFilter | null {
   if (!isExplorerView(view)) return null;
 
   let active = true;
@@ -136,7 +118,7 @@ export function attachExplorerFilter(
 
   return {
     refresh: () => view.requestSort(),
-    dispose() {
+    dispose(redraw) {
       active = false;
       restoreSort();
       restoreReveal?.();
@@ -152,7 +134,7 @@ export function attachExplorerFilter(
           reportError(error);
         }
       }
-      view.requestSort();
+      if (redraw) view.requestSort();
     },
   };
 }
